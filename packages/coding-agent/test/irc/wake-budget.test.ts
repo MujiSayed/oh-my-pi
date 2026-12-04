@@ -1,11 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { WakeBudget } from "../../src/irc/mesh-link";
+import { meshPeerKey } from "../../src/irc/mesh-protocol";
 
-const PEER = 101;
-const STRANGER = 202;
+const PEER = meshPeerKey(101);
+const STRANGER = meshPeerKey(202);
 
-function exhaust(budget: WakeBudget, pid: number, now: number): void {
-	while (budget.spend(pid, now));
+function exhaust(budget: WakeBudget, peer: string, now: number): void {
+	while (budget.spend(peer, now));
 }
 
 describe("WakeBudget", () => {
@@ -36,5 +37,11 @@ describe("WakeBudget", () => {
 
 		budget.attended(late + 1_000);
 		expect(budget.spend(PEER, late + 2_000)).toBe(false);
+	});
+
+	it("budgets a session on another workstation apart from the one here that shares its pid", () => {
+		const budget = new WakeBudget();
+		exhaust(budget, PEER, 1_000);
+		expect(budget.spend(meshPeerKey(101, "0123456789abcdef"), 2_000)).toBe(true);
 	});
 });

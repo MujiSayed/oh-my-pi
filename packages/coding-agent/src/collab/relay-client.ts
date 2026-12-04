@@ -8,6 +8,10 @@
  * fatal relay close codes (host conflict, room full) and guest decryption
  * failures never reconnect. Hosts discard undecryptable guest frames without
  * closing the room.
+ *
+ * The frame grammar is the owner's: collab sessions speak `CollabFrame`, and the
+ * agent mesh's workstation link (`irc/mesh-uplink.ts`) rides the same socket
+ * with its own frames, taking over reconnection by closing on every `onClose`.
  */
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -17,10 +21,17 @@ import { open } from "./crypto";
 import type { CollabFrame, EncodedFrame, RelayControlMessage } from "./protocol";
 import { packEnvelope, unpackEnvelope } from "./protocol";
 
+/** The host left: the relay closes its guests and discards the room. */
+export const RELAY_CLOSE_ROOM_CLOSED = 4001;
+/** A guest asked for a room no host has opened. */
+export const RELAY_CLOSE_NO_ROOM = 4004;
+/** A second host asked for a room that has one. */
+export const RELAY_CLOSE_HOST_TAKEN = 4009;
+
 const RELAY_CLOSE_REASONS: Record<number, string> = {
-	4001: "room closed",
-	4004: "no such room",
-	4009: "a host is already connected for this room",
+	[RELAY_CLOSE_ROOM_CLOSED]: "room closed",
+	[RELAY_CLOSE_NO_ROOM]: "no such room",
+	[RELAY_CLOSE_HOST_TAKEN]: "a host is already connected for this room",
 	4029: "room is full",
 };
 
@@ -85,7 +96,7 @@ const WS_BACKPRESSURE_DRAIN_THRESHOLD = 32 * 1024;
 const WS_BACKPRESSURE_DRAIN_RETRY_MS = 25;
 
 interface PendingSend {
-	frames: Iterator<CollabFrame | string>;
+	frames: Iterator<object | string>;
 	targetPeer: number;
 	/** Payload charged against {@link MAX_PENDING_SEND_BYTES} on top of the per-entry overhead; waived while this entry is the head. */
 	bytes: number;
@@ -98,7 +109,7 @@ interface PendingSend {
 	onPrepared?: () => void;
 	preparedEnvelope?: Uint8Array;
 	/** Next batch frame, pulled right after a write so an exhausted batch leaves the head at once. */
-	head?: CollabFrame | string;
+	head?: object | string;
 	/** Supersession key from {@link CollabSocket.sendLatest}; a newer send under it cancels this one while queued. */
 	key?: string;
 }
@@ -110,13 +121,16 @@ export interface CollabSocketOptions {
 	key: CryptoKey;
 }
 
-export class CollabSocket {
+export class CollabSocket<TFrame extends { t: string } = CollabFrame> {
 	/** Fires after every successful (re)connect. */
 	onOpen?: () => void;
-	onFrame?: (frame: CollabFrame, fromPeer: number) => void;
+	onFrame?: (frame: TFrame, fromPeer: number) => void;
 	onControl?: (msg: RelayControlMessage) => void;
-	/** Fires on each close; `willReconnect` distinguishes retries from terminal shutdown. */
-	onClose?: (reason: string, willReconnect: boolean) => void;
+	/**
+	 * Fires on each close; `willReconnect` distinguishes retries from terminal shutdown. `code` is the
+	 * WebSocket close code when the relay or the network ended the connection, absent when this side did.
+	 */
+	onClose?: (reason: string, willReconnect: boolean, code?: number) => void;
 	/** A targeted backlog was discarded to keep the room alive; the peer must resync. Always deferred to a microtask. */
 	onPeerOverload?: (peerId: number) => void;
 
@@ -219,7 +233,7 @@ export class CollabSocket {
 	}
 
 	/** @returns whether the frame was admitted to the queue; a caller awaiting a reply to it has to settle when it was not. */
-	send(frame: CollabFrame | EncodedFrame, targetPeer = 0): boolean {
+	send(frame: TFrame | EncodedFrame, targetPeer = 0): boolean {
 		if (this.#closed) return false;
 		return this.#sendOne(frame, targetPeer);
 	}
@@ -239,13 +253,13 @@ export class CollabSocket {
 	 *
 	 * @returns whether the newest frame was admitted.
 	 */
-	sendLatest(key: string, frame: CollabFrame | EncodedFrame): boolean {
+	sendLatest(key: string, frame: TFrame | EncodedFrame): boolean {
 		const head = this.#pendingSends[0];
 		this.#discardWhere(pending => pending !== head && pending.key === key);
 		return this.#sendOne(frame, 0, key);
 	}
 
-	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string, advisory = false): boolean {
+	#sendOne(frame: TFrame | EncodedFrame, targetPeer: number, key?: string, advisory = false): boolean {
 		if (this.#closed) return false;
 		let serialized: string;
 		try {
@@ -284,7 +298,7 @@ export class CollabSocket {
 	 * @param retainedBytes bytes {@link frames} keeps reachable until it drains; the batch's charge.
 	 * @returns whether the batch was admitted.
 	 */
-	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number): boolean {
+	sendBatch(frames: Iterable<TFrame | EncodedFrame>, targetPeer: number, retainedBytes: number): boolean {
 		if (this.#closed) return false;
 		return this.#enqueueSend({
 			frames: frames[Symbol.iterator](),
@@ -298,7 +312,7 @@ export class CollabSocket {
 	}
 
 	/** Broadcast carrying no replica state; dropped rather than shedding a peer or ending the room. */
-	broadcastAdvisory(frame: CollabFrame | EncodedFrame): boolean {
+	broadcastAdvisory(frame: TFrame | EncodedFrame): boolean {
 		return this.#sendOne(frame, 0, undefined, true);
 	}
 
@@ -816,9 +830,9 @@ export class CollabSocket {
 		this.#recvChain = this.#recvChain
 			.then(async () => {
 				if (stale()) return;
-				let frame: CollabFrame;
+				let frame: TFrame;
 				try {
-					frame = await open(this.#opts.key, envelope.payload);
+					frame = await open<TFrame>(this.#opts.key, envelope.payload);
 				} catch {
 					if (stale()) return;
 					if (this.#opts.role === "host") {
@@ -879,29 +893,35 @@ export class CollabSocket {
 
 	#handleClose(code: number, reason: string): void {
 		if (this.#closed) return;
-		if (code === 4009 && this.#hostReclaimUntil !== undefined && Date.now() < this.#hostReclaimUntil) {
+		if (
+			code === RELAY_CLOSE_HOST_TAKEN &&
+			this.#hostReclaimUntil !== undefined &&
+			Date.now() < this.#hostReclaimUntil
+		) {
 			logger.debug("collab: relay still holds this host's dropped connection; retrying", {
 				attempt: this.#reclaimAttempt,
 			});
 			this.#rejoining = true;
-			this.onClose?.("the relay still holds this host's previous connection", true);
+			this.onClose?.("the relay still holds this host's previous connection", true, code);
 			this.#scheduleRetry(this.#reclaimAttempt++, HOST_RECLAIM_BACKOFF_MAX_MS);
 			return;
 		}
 		const fatalReason = RELAY_CLOSE_REASONS[code];
 		const closeReason = fatalReason ?? (reason || `connection lost (code ${code})`);
-		const retryRoom = this.#opts.role === "guest" && (code === 4001 || (code === 4004 && this.#retryMissingRoom));
+		const retryRoom =
+			this.#opts.role === "guest" &&
+			(code === RELAY_CLOSE_ROOM_CLOSED || (code === RELAY_CLOSE_NO_ROOM && this.#retryMissingRoom));
 		if (retryRoom) {
 			this.#retryMissingRoom = true;
 			this.#rejoining = true;
-			this.onClose?.(closeReason, true);
+			this.onClose?.(closeReason, true, code);
 			this.#scheduleRetry(this.#attempt++);
 			return;
 		}
 		if (fatalReason !== undefined) {
 			this.#closed = true;
 			this.#discardPendingSends();
-			this.onClose?.(fatalReason, false);
+			this.onClose?.(fatalReason, false, code);
 			return;
 		}
 		this.#clearBackpressureDrain();
@@ -910,7 +930,7 @@ export class CollabSocket {
 			this.#hostReclaimUntil = Date.now() + HOST_RECLAIM_WINDOW_MS;
 			this.#reclaimAttempt = 0;
 		}
-		this.onClose?.(closeReason, true);
+		this.onClose?.(closeReason, true, code);
 		this.#scheduleRetry(this.#attempt++);
 	}
 

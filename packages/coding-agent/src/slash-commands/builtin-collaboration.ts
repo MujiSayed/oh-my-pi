@@ -5,6 +5,18 @@ import { formatKeyHint } from "../ui/keys/hints";
 import { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
+import { resolveCollabRelayUrl } from "../collab/settings";
+import { daemonClient } from "../daemon/client";
+import {
+	MESH_JOIN_METHOD,
+	MESH_LEAVE_METHOD,
+	MESH_PAIR_METHOD,
+	MESH_RENAME_METHOD,
+	MESH_STATUS_METHOD,
+	type MeshLinkStatus,
+} from "../irc/mesh-pairing";
+import { AGENT_MESH_KIND, AGENT_MESH_VERSION } from "../irc/mesh-protocol";
+import { cfgTaskCrossInstance } from "../task/settings";
 import { settings } from "../config/settings";
 import { parseExportArgs } from "../export/html/args";
 import { shareSession } from "../export/share";
@@ -94,6 +106,135 @@ function formatCollabHosts(hosts: CollabHostSnapshot[]): string {
 		);
 	}
 	return lines.join("\n");
+}
+
+const MESH_USAGE = "Usage: /collab mesh [pair [relay] | join <code> | name <name> | leave]";
+/** How long `/collab mesh pair|join` waits for the link it just started to find the other workstations. */
+const MESH_SETTLE_POLLS = 12;
+const MESH_SETTLE_POLL_MS = 300;
+
+/** Run pairing call `method` on the daemon's `agents` module; resolves with where this workstation's link stands. */
+async function meshLinkCall(method: string, params?: Record<string, string>): Promise<MeshLinkStatus> {
+	const client = await daemonClient();
+	if (client.welcome.caps[AGENT_MESH_KIND] !== AGENT_MESH_VERSION) {
+		throw new Error(
+			`the running ${APP_NAME} daemon is another build and cannot pair workstations; close the other ${APP_NAME} sessions and retry`,
+		);
+	}
+	return client.call<MeshLinkStatus>(AGENT_MESH_KIND, method, params);
+}
+
+/** A link that just (re)started reports `connecting`, then its workstations before their sessions: wait both out. */
+async function settledMeshLink(started: MeshLinkStatus): Promise<MeshLinkStatus> {
+	let status = started;
+	for (let poll = 0; poll < MESH_SETTLE_POLLS; poll++) {
+		const settling = status.state === "connecting" || status.stations.some(station => station.instances === 0);
+		if (!settling) break;
+		await Bun.sleep(MESH_SETTLE_POLL_MS);
+		status = await meshLinkCall(MESH_STATUS_METHOD);
+		if (status.state !== "connecting" && status.stations.length === 0) break;
+	}
+	return status;
+}
+
+/** Where the link of a paired workstation stands, in a phrase. `joined`: this session takes part in the agent mesh. */
+function meshLinkPhrase(status: MeshLinkStatus, joined: boolean): string {
+	const relay = sanitizeDisplayLine((status.relay ?? "").replace(/^wss?:\/\//, ""));
+	const reason = sanitizeDisplayLine(status.error ?? "");
+	switch (status.state) {
+		case "hub":
+		case "spoke":
+			return status.stations.length === 0
+				? `connected through ${relay}; no other workstation is online`
+				: `connected through ${relay}`;
+		case "connecting":
+			return `connecting through ${relay}…`;
+		case "retrying":
+			return `${relay} is unreachable (${reason}); retrying`;
+		case "refused":
+			return `refused: ${reason}`;
+		default:
+			return joined
+				? "not connected: this session has not joined the agent mesh"
+				: "not connected: turn on Cross-Instance Agent Messaging (task.crossInstance)";
+	}
+}
+
+/** `/collab mesh` report. Workstation names and errors come from other machines, so each is sanitized. */
+function formatMeshStatus(status: MeshLinkStatus, joined: boolean): string {
+	const theme = currentTheme();
+	if (!status.station || !status.code) {
+		return [
+			"This workstation is not in a mesh",
+			` ${bullet()} ${theme.fg("muted", "start one:")} /collab mesh pair`,
+			` ${bullet()} ${theme.fg("muted", "join the one another workstation started:")} /collab mesh join <code>`,
+		].join("\n");
+	}
+	const heading = theme.fg("success", `Mesh workstation ${sanitizeDisplayLine(status.station.name)}`);
+	const lines = [
+		truncateToWidth(`${heading} ${theme.fg("muted", `— ${meshLinkPhrase(status, joined)}`)}`, TRUNCATE_LENGTHS.RECAP),
+	];
+	for (const station of status.stations) {
+		const sessions =
+			station.instances === 0
+				? `no ${APP_NAME} session in the mesh`
+				: `${station.instances} ${APP_NAME} session${station.instances === 1 ? "" : "s"}`;
+		lines.push(` ${bullet()} ${sanitizeDisplayLine(station.name)} ${theme.fg("muted", `— ${sessions}`)}`);
+	}
+	// Never truncated: the code is what the other workstation types.
+	lines.push(
+		` ${bullet()} ${theme.fg("muted", "add a workstation, from there:")} /collab mesh join ${status.code}`,
+		theme.fg(
+			"dim",
+			"Whoever holds this code can read and message your agents: keep it like a password. Agents find the other workstations' sessions at agent://peers.",
+		),
+	);
+	return lines.join("\n");
+}
+
+/** `/collab mesh`: pair this workstation with the user's others, rename or unpair it, or show where its link stands. */
+async function runMeshCommand(ctx: InteractiveModeContext, args: string): Promise<void> {
+	const { verb, rest } = parseSubcommand(args);
+	let status: MeshLinkStatus;
+	try {
+		switch (verb) {
+			case "":
+			case "status":
+				status = await meshLinkCall(MESH_STATUS_METHOD);
+				break;
+			case "pair":
+				status = await settledMeshLink(
+					await meshLinkCall(MESH_PAIR_METHOD, { relay: resolveCollabRelayUrl(ctx.settings, rest) }),
+				);
+				break;
+			case "join":
+				if (!rest) {
+					ctx.showError(MESH_USAGE);
+					return;
+				}
+				status = await settledMeshLink(await meshLinkCall(MESH_JOIN_METHOD, { code: rest }));
+				break;
+			case "name":
+				if (!rest) {
+					ctx.showError(MESH_USAGE);
+					return;
+				}
+				status = await settledMeshLink(await meshLinkCall(MESH_RENAME_METHOD, { name: rest }));
+				break;
+			case "leave":
+				await meshLinkCall(MESH_LEAVE_METHOD);
+				ctx.showStatus("Left the mesh. The other workstations stay paired with each other.");
+				return;
+			default:
+				ctx.showError(MESH_USAGE);
+				return;
+		}
+	} catch (err) {
+		const message = sanitizeDisplayLine(`Mesh: ${errorMessage(err)}`);
+		ctx.showError(truncateToWidth(message, TRUNCATE_LENGTHS.RECAP));
+		return;
+	}
+	ctx.showStatus(formatMeshStatus(status, cfgTaskCrossInstance.get(ctx.settings)), { dim: false });
 }
 
 /** `/advisor`, bare/`toggle`/`on`/`off`: apply the switch and return the reply; `warn` receives config warnings. */
@@ -317,13 +458,14 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "collab",
 		icon: "broadcast",
-		description: "Share this session live via a relay",
-		inlineHint: "[start|view|list|stop|status] [relayUrl]",
+		description: "Share this session live, or link your workstations' agents",
+		inlineHint: "[start|view|list|stop|status|mesh] [relayUrl]",
 		subcommands: subcommands({
 			view: "Share a read-only link (guests can watch, not prompt)",
 			list: "List active local Collab hosts (no links; use `omp collab link`)",
 			status: "Show link + participants",
 			stop: "Stop sharing",
+			mesh: "Pair this workstation with your others so their agents can message each other",
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
@@ -336,6 +478,10 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		handleTui: clearThen(async (ctx, command) => {
 			const args = command.args.trim();
 			const { verb, rest } = parseSubcommand(args);
+			if (verb === "mesh") {
+				await runMeshCommand(ctx, rest);
+				return;
+			}
 			if (verb === "stop") {
 				await ctx.collabController.stop("host stopped");
 				ctx.showStatus("Collab stopped");

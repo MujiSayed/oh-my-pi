@@ -2,6 +2,8 @@
 
 `/collab` shares your running session with other omp instances in real time. Guests render the **same session natively in their own TUI** — streaming assistant text, tool-call cards, footer state (cwd, model, context %, cost), ctrl+o expansion, `/dump` — no terminal mirroring. Guests can prompt and interrupt the agent; the host machine runs the agent and all tools.
 
+`/collab mesh` is the other shape of collaboration: one person on several machines. It pairs your workstations so the agents on them message each other, with no session shared. See [Workstation mesh](#workstation-mesh).
+
 ## Quick start
 
 Host:
@@ -38,6 +40,7 @@ The guest's previous session is restored on `/leave` (or when the host stops).
 | `/collab status`       | Show link + participants                                                            |
 | `/collab stop`         | Stop sharing                                                                        |
 | `/collab list`         | List every active local Collab host (no links)                                      |
+| `/collab mesh …`       | Pair this workstation with your others; see [Workstation mesh](#workstation-mesh)   |
 | `/join <link>`         | Join a shared session as a guest                                                    |
 | `/leave`               | Leave (guest) or stop sharing (host)                                                |
 
@@ -151,6 +154,58 @@ When a guest joins during an assistant turn, that in-flight turn appears on the 
 
 Set `collab.webUrl` when the browser UI is hosted separately from the websocket relay. When empty, `/collab` derives `http(s)://host[:port]` from `collab.relayUrl`; explicit web UI URLs must use `https://` except for localhost/loopback `http://` development origins, and cannot contain a query string or fragment. The generated browser URL still carries the relay-specific collab link in the fragment.
 
+## Workstation mesh
+
+`/collab mesh` pairs your workstations so the agents on them work as one roster. An agent on the desktop lists the sessions running on the laptop, messages them, reads their output and gets their replies, the same way omp sessions on a single machine already reach each other. Nothing is mirrored and no session is shared: every machine runs its own agents and tools, and code moves between them through git.
+
+### Pairing
+
+On the first workstation:
+
+```
+/collab mesh pair
+```
+
+prints a pairing code. On every other workstation:
+
+```
+/collab mesh join <code>
+```
+
+That is the whole setup. The pairing is stored once per machine, not per profile or project, and every omp session on that machine takes part in it while `task.crossInstance` is on (the default). `/collab mesh` reports where the link stands and which workstations are online.
+
+| Command                     | Effect                                                                                                                                  |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `/collab mesh`              | Show this workstation's name, its link, the other workstations online, and the pairing code                                             |
+| `/collab mesh pair [relay]` | Start a mesh (through `collab.relayUrl` unless a relay is given) and print its pairing code; on a paired workstation, print the code again |
+| `/collab mesh join <code>`  | Join the mesh another workstation started                                                                                               |
+| `/collab mesh name <name>`  | Rename this workstation (default: its hostname)                                                                                         |
+| `/collab mesh leave`        | Unpair this workstation                                                                                                                 |
+
+### Addressing
+
+A session on another workstation is `<pid>@<workstation>`:
+
+- `agent://peers` lists the sessions working on this project: those in the same directory on this machine, and those on other workstations whose `origin` remote is the same repository. `agent://peers?all` lists every session on every workstation.
+- `write agent://<pid>@<workstation>` messages that session's main agent, `agent://<pid>@<workstation>/<id>` one of its subagents. The message wakes an idle agent as one from a session on the same machine does, and the reply comes back to the sender's address.
+- `read agent://<pid>@<workstation>[/<id>[/<json-path>]]` returns that agent's output or progress. The session that owns the agent answers the read; no file is fetched from the other machine. A read carries at most 1,000,000 characters and says so when it cut the output.
+
+Workstation names are lowercase letters, digits and hyphens. Two workstations with the same name get the start of their id appended (`laptop-3f9a`) while both are online.
+
+### How it connects
+
+The mesh uses the `/collab` relay and its end-to-end encryption, but none of its rooms: the relay room and the AES-256-GCM key are both derived (HKDF-SHA256) from the pairing code under mesh-only labels. A pairing code opens no collab session, and a collab link pairs with no mesh. The relay sees ciphertext only.
+
+The relay admits one host per room and lets guests talk to that host alone, so the workstations elect a hub through it: each asks for the room as host, one is admitted, and the others join as its guests. The hub forwards traffic between the others. When the hub goes away the relay closes the room and the remaining workstations repeat the race. The relay notices a hub whose connection died silently after about 40 seconds; until then, messages routed through it time out.
+
+Each machine holds one connection, kept by the omp daemon while at least one omp session with `task.crossInstance` runs there. With no session running, the workstation is offline to the mesh.
+
+### Trust
+
+Whoever holds the pairing code is a workstation of the mesh: it can list your sessions, read your agents' output, and send messages that wake agents, which then act with their own tools. Keep the code like a password. A workstation cannot be removed from the outside: to drop a machine you no longer trust, run `/collab mesh leave` on the others and pair them again with a new code.
+
+A session accepts at most 20 waking messages per 10 minutes from one other session until its user types, across workstations as on one machine.
+
 ## Settings
 
 | Setting               | Default               | Meaning                                                                                                        |
@@ -184,6 +239,8 @@ The relay is a small content-blind Go service. It keeps no state beyond live con
 - [`src/collab/protocol.ts`](../packages/coding-agent/src/collab/protocol.ts), [`crypto.ts`](../packages/coding-agent/src/collab/crypto.ts), [`relay-client.ts`](../packages/coding-agent/src/collab/relay-client.ts) — frames, links, encryption, and transport
 - [`src/collab/registry.ts`](../packages/coding-agent/src/collab/registry.ts) — private local host discovery
 - [`src/collab/settings.ts`](../packages/coding-agent/src/collab/settings.ts) — `collab.*` defaults
+- [`src/irc/mesh-pairing.ts`](../packages/coding-agent/src/irc/mesh-pairing.ts), [`mesh-uplink.ts`](../packages/coding-agent/src/irc/mesh-uplink.ts) — workstation pairing, key derivation, relay link and hub election
+- [`src/daemon/modules/agents.ts`](../packages/coding-agent/src/daemon/modules/agents.ts), [`src/irc/mesh-link.ts`](../packages/coding-agent/src/irc/mesh-link.ts), [`mesh-protocol.ts`](../packages/coding-agent/src/irc/mesh-protocol.ts) — per-machine agent room, session side, and the mesh wire protocol
 - [`packages/collab-web`](../packages/collab-web/) — browser guest and local development relay
 
 ## Architecture notes

@@ -120,7 +120,10 @@ it("lists cross-project peers before indexed and unindexed history, even when hi
 		};
 		const source = new ChatMentionSource({
 			getCwd: () => cwd,
-			mesh: () => ({ project: cwd, peers: ({ allProjects } = {}) => (allProjects ? [other] : []) }),
+			mesh: () => ({
+				sameProject: peer => peer.project === cwd,
+				peers: ({ allProjects } = {}) => (allProjects ? [other] : []),
+			}),
 		});
 		await source.warm();
 		const query = ask("@chat:Indexed");
@@ -340,7 +343,7 @@ describe("PeerMentions", () => {
 		{ pid: 7100, project: "/work/stencil", title: "Gone", sessionFile: null, status: "parked", agents: [] },
 	];
 	const mesh: MentionMesh = {
-		project: "/work/app",
+		sameProject: peer => peer.project === "/work/app",
 		peers: options => (options?.allProjects ? peers : peers.filter(peer => peer.project === "/work/app")),
 	};
 	const source = new PeerMentions({ mesh: () => mesh });
@@ -354,6 +357,39 @@ describe("PeerMentions", () => {
 		const locked = source.querySync(ask("@chat:"));
 		expect(inserts(locked)).toEqual(["agent://4812", "agent://7001", "agent://7100"]);
 		expect(locked.items[1]!.pickerItem.facts?.right).toBe("stencil · pid 7001");
+	});
+
+	it("addresses a peer on another workstation as <pid>@<workstation> and names where it runs", () => {
+		const desk = { id: "0123456789abcdef", name: "desk" };
+		const away: MeshPeer[] = [
+			{
+				pid: 4812,
+				project: "/Users/me/app",
+				repo: "github.com/me/app",
+				title: "Clone",
+				sessionFile: null,
+				status: "idle",
+				agents: [],
+				station: desk,
+			},
+			// Another project, on a machine whose paths use the other separator.
+			{
+				pid: 977,
+				project: "C:\\src\\stencil",
+				title: "Elsewhere",
+				sessionFile: null,
+				status: "idle",
+				agents: [],
+				station: desk,
+			},
+		];
+		const paired: MentionMesh = { sameProject: peer => peer.repo === "github.com/me/app", peers: () => away };
+		const locked = new PeerMentions({ mesh: () => paired }).querySync(ask("@chat:"));
+		expect(inserts(locked)).toEqual(["agent://4812@desk", "agent://977@desk"]);
+		expect(locked.items.map(item => item.pickerItem.facts?.right)).toEqual([
+			"desk · pid 4812",
+			"desk · stencil · pid 977",
+		]);
 	});
 });
 

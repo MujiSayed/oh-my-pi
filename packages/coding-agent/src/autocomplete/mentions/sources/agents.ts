@@ -4,13 +4,14 @@
  * session is what a teammate can be addressed at.
  *
  * 100% synchronous Tier 0. Unlocked `@` lists peers of this project only;
- * `@chat:` adds every other project's, tagged with their folder name.
+ * `@chat:` adds every other project's, tagged with their folder name. A peer
+ * on a paired workstation carries that workstation's name.
  */
 import * as path from "node:path";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { agentMesh } from "../../../irc/mesh";
-import type { MeshPeer } from "../../../irc/mesh-protocol";
+import { formatPeerAddress, type MeshPeer } from "../../../irc/mesh-protocol";
 import type { AgentStatus } from "../../../registry/agent-registry";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 import {
@@ -27,8 +28,8 @@ const MAX_PEER_ITEMS = 25;
 
 /** The part of the mesh link (`AgentMesh`) the peers source reads. */
 export interface MentionMesh {
-	/** Canonical project directory of this instance. */
-	readonly project: string | undefined;
+	/** Whether `peer` works on this instance's project. */
+	sameProject(peer: MeshPeer): boolean;
 	/** Other instances in this project, or in every project with `allProjects`. */
 	peers(options?: { allProjects?: boolean }): readonly MeshPeer[];
 }
@@ -111,13 +112,13 @@ function scoreMatch(
 	return null;
 }
 
-/** `pid <n>`, led by the peer's folder name when `folder` is set (another project). */
+/** `pid <n>`, led by the peer's workstation when it runs on another, and by its folder name when `folder` is set (another project). */
 function peerPlace(peer: MeshPeer, folder: string | undefined): string {
-	return folder ? `${folder} · pid ${peer.pid}` : `pid ${peer.pid}`;
+	return [peer.station?.name, folder, `pid ${peer.pid}`].filter(Boolean).join(" · ");
 }
 
 function buildPeerItem(peer: MeshPeer, folder: string | undefined, tier: MatchTier): MentionItem {
-	const url = `agent://${peer.pid}`;
+	const url = `agent://${formatPeerAddress({ pid: peer.pid, ...(peer.station ? { station: peer.station.name } : {}) })}`;
 	const title = compactTitle(peer.title, `pid ${peer.pid}`);
 	const tone = statusTone(peer.status);
 	const pidFact = peerPlace(peer, folder);
@@ -169,8 +170,13 @@ export class PeerMentions implements MentionPart {
 
 		for (const peer of livePeers) {
 			const title = compactTitle(peer.title, `pid ${peer.pid}`);
-			const folder = peer.project === mesh?.project ? undefined : path.basename(peer.project);
-			const where = `peer ${peer.pid}${folder ? ` ${folder}` : ""}`;
+			// Another workstation's path follows that machine's separator, whatever this one's is.
+			const folder = mesh?.sameProject(peer)
+				? undefined
+				: peer.station
+					? peer.project.split(/[\\/]+/).findLast(Boolean)
+					: path.basename(peer.project);
+			const where = ["peer", peer.pid, peer.station?.name, folder].filter(Boolean).join(" ");
 			const hit = scoreMatch(trimmed, fuzzyQuery, title, `${where} ${peer.status}`, explicit);
 			if (!hit) continue;
 			rows.push({

@@ -4,6 +4,7 @@
  * the draft; what follows it is the message.
  */
 import type { TspTrayStatus } from "@oh-my-pi/pi-wire";
+import { parsePeerAddress } from "../../irc/mesh-protocol";
 
 /** A draft's leading agent mention. */
 export interface DraftAddress {
@@ -20,13 +21,13 @@ export interface Addressee {
 	readonly doing: string;
 }
 
-/** A leading `agent://<id>` mention: a local id, not a mesh peer (`agent://<pid>[/<id>]`) or `all`. */
+/** A leading `agent://<id>` mention: a local id, not a mesh peer (`agent://<pid>[@<workstation>][/<id>]`) or `all`. */
 const LEADING_AGENT = /^\s*agent:\/\/([^\s/"'`()<>]+)(?=\s|$)\s*/;
 
 /** The agent `text` is addressed to, if it starts with a local agent's mention. */
 export function draftAddress(text: string): DraftAddress | undefined {
 	const match = LEADING_AGENT.exec(text);
 	const id = match?.[1]?.replace(/[.,;:!?]+$/, "");
-	if (!match || !id || id === "all" || /^\d+$/.test(id)) return undefined;
+	if (!match || !id || id === "all" || parsePeerAddress(id)) return undefined;
 	return { id, bodyFrom: match[0].length };
 }

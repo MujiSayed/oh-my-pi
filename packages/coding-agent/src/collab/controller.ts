@@ -19,7 +19,7 @@ import { truncateToWidth } from "../utils/text-width";
 import { CollabHost, CollabHostStoppedError, CollabRelayUnavailableError } from "./host";
 import type { CollabAccess } from "./registry";
 
-import { cfgCollabAutoStart, cfgCollabRelayUrl, cfgCollabWebUrl } from "./settings";
+import { cfgCollabAutoStart, cfgCollabWebUrl, resolveCollabRelayUrl } from "./settings";
 
 export type CollabAutoStart = "off" | CollabAccess;
 
@@ -218,17 +218,6 @@ export class CollabController {
 		await this.#ops;
 	}
 
-	#resolveRelayUrl(relay?: string): string {
-		const input = relay?.trim() || cfgCollabRelayUrl.get(this.#ctx.settings) || "";
-		if (!input) {
-			throw new Error(
-				"No relay configured. Set collab.relayUrl in /settings or pass one: /collab relay.example.com",
-			);
-		}
-		// Scheme-less relay args default to wss (ws:// must be spelled out for localhost).
-		return input.includes("://") ? input : `wss://${input}`;
-	}
-
 	/**
 	 * Install the next room synchronously at ordinary startup so early dialogs
 	 * can be retained. During a session transition, wait for its final identity
@@ -248,7 +237,7 @@ export class CollabController {
 		if (this.#shutdown) throw new CollabHostStoppedError("collab controller shut down");
 		if (stopEpoch !== this.#stopEpoch) throw new CollabHostStoppedError("collab controller stopped");
 		if (this.#ctx.collabGuest) throw new CollabHostStoppedError("collab guest owns the session");
-		const relayUrl = this.#resolveRelayUrl(relay);
+		const relayUrl = resolveCollabRelayUrl(this.#ctx.settings, relay);
 		const webUrl = cfgCollabWebUrl.get(this.#ctx.settings) || "";
 		this.#observeSessionChanges();
 		const previous = this.#host;

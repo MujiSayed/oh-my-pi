@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register } from "../config/registry";
+import type { Settings } from "../config/settings";
 import { DEFAULT_RELAY_URL } from "./protocol";
 
 // Collab
@@ -17,6 +18,19 @@ export const cfgCollabRelayUrl = register({
 		description: "Relay used by /collab (wss://host[:port])",
 	},
 });
+
+/**
+ * The relay a `/collab` command meets at: `relay` (`host[:port]`, or a full
+ * URL) when given, else `collab.relayUrl`. Scheme-less input means wss; plain
+ * ws:// has to be spelled out, and the relay client allows it for localhost only.
+ */
+export function resolveCollabRelayUrl(settings: Settings, relay?: string): string {
+	const input = relay?.trim() || cfgCollabRelayUrl.get(settings) || "";
+	if (!input) {
+		throw new Error("No relay configured. Set collab.relayUrl in /settings or pass one: /collab relay.example.com");
+	}
+	return input.includes("://") ? input : `wss://${input}`;
+}
 
 export const cfgCollabWebUrl = register({
 	id: "collab.webUrl",

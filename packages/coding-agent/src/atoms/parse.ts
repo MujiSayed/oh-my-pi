@@ -1,5 +1,6 @@
 import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
 import { allowsSkillTokens, isLocalExecutionDraft, SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
+import { formatPeerAddress, parsePeerAddress } from "../irc/mesh-protocol";
 import { MODEL_MENTION_RE, resolveModelMentionToken } from "../session/model-mention-syntax";
 import { splitCardTitle } from "../utils/title-card";
 
@@ -14,7 +15,8 @@ const SECRET_MENTION_SCAN = new RegExp(SECRET_MENTION_RE);
 
 export interface MentionChipHost {
 	readonly localAgentLabel?: (id: string) => string | undefined;
-	readonly peerLabel?: (pid: number, id?: string) => string | undefined;
+	/** Display name of a mesh peer; `station` is the workstation label of one that runs elsewhere. */
+	readonly peerLabel?: (pid: number, id?: string, station?: string) => string | undefined;
 	readonly sessionTitle?: (id: string) => string | undefined;
 }
 
@@ -52,14 +54,15 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 			if (rest === "all") return undefined;
 			const [head, id, extra] = rest.split("/");
 			if (!head || extra !== undefined) return undefined;
-			if (!/^\d+$/.test(head))
+			const instance = parsePeerAddress(head);
+			if (!instance)
 				return id === undefined ? make("chat", host.localAgentLabel?.(head) || head, undefined, head) : undefined;
-			const pid = Number(head);
+			const { pid, station } = instance;
 			if (!Number.isSafeInteger(pid)) return undefined;
-			const resolved = host.peerLabel?.(pid, id || undefined);
+			const resolved = host.peerLabel?.(pid, id || undefined, station);
 			return make(
 				"chat",
-				resolved || `pid ${pid}${id ? `/${id}` : ""}`,
+				resolved || `pid ${formatPeerAddress({ ...instance, ...(id ? { id } : {}) })}`,
 				resolved ? `${resolved} #${pid}` : undefined,
 			);
 		}

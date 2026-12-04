@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/collab mesh` to pair your workstations: agents list the sessions on your other machines at `agent://peers`, and message and read them as `agent://<pid>@<workstation>`
+- Added `workstation` and `repo` to the entries of `agent://peers?json`
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

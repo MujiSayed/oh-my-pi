@@ -34,7 +34,7 @@ export async function seal(key: CryptoKey, frame: CollabFrame): Promise<Uint8Arr
 	return sealText(key, JSON.stringify(frame));
 }
 
-/** Inverse of {@link seal}. Throws on auth failure or malformed input. */
-export async function open(key: CryptoKey, data: Uint8Array): Promise<CollabFrame> {
-	return JSON.parse(await openText(key, data)) as CollabFrame;
+/** Inverse of {@link seal}, for whichever frame grammar the room speaks. Throws on auth failure or malformed input. */
+export async function open<TFrame = CollabFrame>(key: CryptoKey, data: Uint8Array): Promise<TFrame> {
+	return JSON.parse(await openText(key, data)) as TFrame;
 }

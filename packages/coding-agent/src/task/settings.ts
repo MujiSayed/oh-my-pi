@@ -510,7 +510,10 @@ export const cfgTaskEnableLsp = register({
 	},
 });
 
-/** Allow interactive and RPC instances on this machine to discover and message each other's agents. */
+/**
+ * Allow interactive and RPC instances on this machine, and on the workstations paired with it
+ * (`/collab mesh`), to discover and message each other's agents.
+ */
 export const cfgTaskCrossInstance = register({
 	id: "task.crossInstance",
 	type: "boolean",
@@ -519,7 +522,8 @@ export const cfgTaskCrossInstance = register({
 		tab: "tasks",
 		group: "Subagents",
 		label: "Cross-Instance Agent Messaging",
-		description: "Let other omp instances on this machine read agent outputs and send messages that can wake agents",
+		description:
+			"Let other omp instances on this machine, and on workstations paired with /collab mesh, read agent outputs and send messages that can wake agents",
 	},
 });
 

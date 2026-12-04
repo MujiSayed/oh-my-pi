@@ -1,6 +1,7 @@
 import { decodeJwt } from "@oh-my-pi/pi-ai/registry/oauth/openai-codex";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { AuthStorage } from "../session/auth-storage";
+import { repositoryIdentity } from "../utils/repository-identity";
 import { resolveExactSecurityOAuthAccess } from "./auth";
 import {
 	createSecurityEvidenceId,
@@ -555,21 +556,6 @@ function normalizeFinding(
 	const remediation = text(commit.proposed_patch) ?? text(raw.proposed_patch);
 	if (remediation) finding.remediation = remediation;
 	return finding;
-}
-
-function repositoryIdentity(value: string): string {
-	const trimmed = value
-		.trim()
-		.replace(/\/+$/, "")
-		.replace(/\.git$/, "");
-	const scpStyle = trimmed.match(/^[^@]+@([^:]+):(.+)$/);
-	if (scpStyle) return `${scpStyle[1]!.toLowerCase()}/${scpStyle[2]!.replace(/^\/+/, "").toLowerCase()}`;
-	try {
-		const parsed = new URL(trimmed);
-		return `${parsed.hostname.toLowerCase()}/${parsed.pathname.replace(/^\/+/, "").toLowerCase()}`;
-	} catch {
-		return trimmed.toLowerCase();
-	}
 }
 
 async function assertCloudRepositoryMatchesStore(

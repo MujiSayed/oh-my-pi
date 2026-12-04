@@ -1,20 +1,26 @@
 /**
  * Instance side of the agent mesh (see `mesh-protocol.ts`): joins the
  * daemon's global room, mirrors its roster, sends messages to agents of other
- * omp instances (any project) and hands theirs to the local {@link IrcBus}.
+ * omp instances (any project, on this machine or a paired workstation) and
+ * hands theirs to the local {@link IrcBus}. It also answers reads of this
+ * instance's agents that come from another workstation, and asks theirs.
  *
  * Bound to the interactive or RPC main session's settings by {@link bindAgentMesh};
  * without a daemon (or one lacking the `agents` module) the mesh stays empty
  * and every remote send fails with a clear receipt.
  */
-import type { IrcDeliveryReceipt } from "./irc-types";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
-import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
+import { InternalUrlRouter } from "../internal-urls/router";
+import type { InternalResource } from "../internal-urls/types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import type { AgentSession } from "../session/agent-session";
+import { repositoryIdentity } from "../utils/repository-identity";
 import { IrcBus } from "./bus";
+import type { IrcDeliveryReceipt } from "./irc-types";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -23,9 +29,13 @@ import {
 	lineReader,
 	type MeshDown,
 	type MeshPeer,
+	type MeshReadResult,
+	type MeshStation,
 	type MeshSubagent,
 	type MeshUp,
+	meshPeerKey,
 	type PeerAddress,
+	parsePeerAddress,
 } from "./mesh-protocol";
 
 /** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
@@ -36,28 +46,29 @@ const WAKE_WINDOW_MS = 10 * 60_000;
  * Per-peer wake budget. Bounds how long two instances can keep waking each
  * other unattended: ping-pong between models stops at the budget instead of
  * running forever. A person typing here attends the conversations this
- * instance took part in, so those peers' budgets start over.
+ * instance took part in, so those peers' budgets start over. Peers are keyed
+ * by {@link meshPeerKey}: a pid alone names an instance on one workstation only.
  */
 export class WakeBudget {
-	readonly #wakes = new Map<number, number[]>();
+	readonly #wakes = new Map<string, number[]>();
 	/** When this instance last messaged each peer. */
-	readonly #sentTo = new Map<number, number>();
+	readonly #sentTo = new Map<string, number>();
 
-	/** Count one message from `pid`; false once its budget for the window is spent. */
-	spend(pid: number, now = Date.now()): boolean {
-		const recent = (this.#wakes.get(pid) ?? []).filter(at => now - at < WAKE_WINDOW_MS);
+	/** Count one message from `peer`; false once its budget for the window is spent. */
+	spend(peer: string, now = Date.now()): boolean {
+		const recent = (this.#wakes.get(peer) ?? []).filter(at => now - at < WAKE_WINDOW_MS);
 		if (recent.length >= WAKE_BUDGET) {
-			this.#wakes.set(pid, recent);
+			this.#wakes.set(peer, recent);
 			return false;
 		}
 		recent.push(now);
-		this.#wakes.set(pid, recent);
+		this.#wakes.set(peer, recent);
 		return true;
 	}
 
-	/** Record a message from this instance to `pid`. */
-	sent(pid: number, now = Date.now()): void {
-		this.#sentTo.set(pid, now);
+	/** Record a message from this instance to `peer`. */
+	sent(peer: string, now = Date.now()): void {
+		this.#sentTo.set(peer, now);
 	}
 
 	/**
@@ -65,38 +76,89 @@ export class WakeBudget {
 	 * within the window. A peer it never answered keeps its count.
 	 */
 	attended(now = Date.now()): void {
-		for (const [pid, at] of this.#sentTo) {
-			if (now - at < WAKE_WINDOW_MS) this.#wakes.delete(pid);
-			else this.#sentTo.delete(pid);
+		for (const [peer, at] of this.#sentTo) {
+			if (now - at < WAKE_WINDOW_MS) this.#wakes.delete(peer);
+			else this.#sentTo.delete(peer);
 		}
 	}
 }
 
 const RECEIPT_TIMEOUT_MS = 40_000;
+/** Longer than the rooms' own read timeouts, so their failure arrives first. */
+const READ_TIMEOUT_MS = 25_000;
 const REJOIN_DELAY_MS = 1_000;
+/** Characters of an agent's output another workstation gets in one read; the rest is cut, with a note. */
+const MAX_READ_CHARS = 1_000_000;
+
+/** The part of the daemon client the mesh uses. */
+export type MeshDaemon = Pick<DaemonClient, "welcome" | "open" | "attach" | "release" | "onReconnect">;
+
+/** `host/path` of the `origin` remote of the repository holding `projectDir`; undefined without one. */
+async function projectRepository(projectDir: string): Promise<string | undefined> {
+	try {
+		const origin = await vcs.git(projectDir)?.remoteUrl("origin");
+		return origin ? repositoryIdentity(origin) : undefined;
+	} catch (error) {
+		logger.debug("agent mesh: no repository identity", { error: toError(error).message });
+		return undefined;
+	}
+}
+
+/** What another workstation gets of a resolved `agent://` read. */
+function readResult(resource: InternalResource<string | Buffer>): MeshReadResult {
+	if (typeof resource.content !== "string") {
+		return { ok: false, error: "This agent's output is binary and cannot be read from another workstation." };
+	}
+	const notes = [...(resource.notes ?? [])];
+	let content = resource.content;
+	if (content.length > MAX_READ_CHARS) {
+		notes.push(`Truncated: the first ${MAX_READ_CHARS} of ${content.length} characters crossed the mesh`);
+		content = content.slice(0, MAX_READ_CHARS);
+	}
+	return {
+		ok: true,
+		content,
+		contentType: resource.contentType,
+		...(notes.length > 0 ? { notes } : {}),
+		...(resource.shape ? { shape: resource.shape } : {}),
+		...(resource.absent ? { absent: true } : {}),
+	};
+}
 
 /** The mesh link of this process. */
 export class AgentMesh {
 	readonly #projectDir: string;
 	/** Canonical {@link #projectDir}, resolved on the first join. */
 	#project: string | undefined;
+	/** {@link projectRepository} of {@link #projectDir}, looked up once. */
+	#repo: Promise<string | undefined> | undefined;
+	/** What {@link #repo} resolved to. */
+	#repoIdentity: string | undefined;
 	readonly #session: AgentSession;
+	readonly #connectDaemon: () => Promise<MeshDaemon>;
 	readonly #unsubscribeSession: (() => void)[];
 	readonly #lifetime = new AbortController();
 	#unsubscribeReconnect?: () => void;
 	#unsubscribeRegistry?: () => void;
-	#client: DaemonClient | undefined;
+	#client: MeshDaemon | undefined;
 	#tunnel: DaemonTunnel | undefined;
 	#lease: string | undefined;
 	#joining: Promise<void> | undefined;
-	#peers = new Map<number, MeshPeer>();
+	/** The roster, by {@link meshPeerKey}. */
+	#peers = new Map<string, MeshPeer>();
+	/** This workstation, once the room reports it paired. */
+	#station: MeshStation | undefined;
+	/** The other workstations now connected. */
+	#stations: MeshStation[] = [];
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
+	readonly #reads = new Map<string, { resolve: (result: MeshReadResult) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
 	#publishQueued = false;
 
-	constructor(projectDir: string, session: AgentSession) {
+	constructor(projectDir: string, session: AgentSession, connectDaemon: () => Promise<MeshDaemon> = daemonClient) {
 		this.#projectDir = projectDir;
 		this.#session = session;
+		this.#connectDaemon = connectDaemon;
 		// A rename, a switch to another session or a `/move` changes what peers see of this instance.
 		this.#unsubscribeSession = [
 			session.sessionManager.onSessionNameChanged(() => this.#schedulePublish()),
@@ -111,27 +173,59 @@ export class AgentMesh {
 		return this.#project;
 	}
 
+	/** This workstation under its address label; undefined while it is not paired with others. */
+	get station(): MeshStation | undefined {
+		return this.#station;
+	}
+
+	/** The user's other workstations now connected. */
+	get stations(): readonly MeshStation[] {
+		return this.#stations;
+	}
+
+	/**
+	 * Whether `peer` works on this instance's project: the same directory on this
+	 * machine, the same repository on another workstation, where paths differ.
+	 */
+	sameProject(peer: MeshPeer): boolean {
+		if (!peer.station) return peer.project === this.#project;
+		return this.#repoIdentity !== undefined && peer.repo === this.#repoIdentity;
+	}
+
 	/** Live instances in this project, or in every project with `allProjects`; this one excluded. */
 	peers(options?: { allProjects?: boolean }): MeshPeer[] {
 		return [...this.#peers.values()].filter(
-			peer => peer.pid !== process.pid && (options?.allProjects || peer.project === this.#project),
+			peer =>
+				(peer.station !== undefined || peer.pid !== process.pid) &&
+				(options?.allProjects || this.sameProject(peer)),
 		);
 	}
 
-	/** A live instance by pid, whatever its project. */
-	peer(pid: number): MeshPeer | undefined {
-		return pid === process.pid ? undefined : this.#peers.get(pid);
+	/** `address` with its workstation label dropped when that names this workstation. */
+	localize(address: PeerAddress): PeerAddress {
+		if (address.station === undefined || address.station !== this.#station?.name) return address;
+		return { pid: address.pid, ...(address.id === undefined ? {} : { id: address.id }) };
+	}
+
+	/** A live instance by address, whatever its project; never this one. */
+	peer(address: Pick<PeerAddress, "pid" | "station">): MeshPeer | undefined {
+		const { pid, station: label } = this.localize(address);
+		if (label === undefined) return pid === process.pid ? undefined : this.#peers.get(meshPeerKey(pid));
+		const station = this.#stations.find(candidate => candidate.name === label);
+		return station && this.#peers.get(meshPeerKey(pid, station.id));
 	}
 
 	/**
 	 * Display name of a remote agent: its instance's session title in place of
-	 * the pid (`<title>/<id>` for a subagent). Undefined while that instance has
-	 * no title; messages still address {@link formatPeerAddress}.
+	 * the pid (`<title>/<id>` for a subagent), with its workstation when it runs
+	 * on another. Undefined while that instance has no title; messages still
+	 * address {@link formatPeerAddress}.
 	 */
 	label(address: PeerAddress): string | undefined {
-		const title = this.peer(address.pid)?.title;
-		if (!title) return undefined;
-		return address.id ? `${title}/${address.id}` : title;
+		const peer = this.peer(address);
+		if (!peer?.title) return undefined;
+		const name = address.id ? `${peer.title}/${address.id}` : peer.title;
+		return peer.station ? `${name} @${peer.station.name}` : name;
 	}
 
 	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
@@ -140,14 +234,16 @@ export class AgentMesh {
 		const tunnel = this.#tunnel;
 		if (!tunnel)
 			return Promise.resolve({ to: address, outcome: "failed", error: "Not connected to the agent mesh." });
-		if (!this.#peers.has(to.pid)) {
+		const peer = this.peer(to);
+		if (!peer) {
+			const where = to.station === undefined ? "" : ` on workstation ${to.station}`;
 			return Promise.resolve({
 				to: address,
 				outcome: "failed",
-				error: `No live omp instance with pid ${to.pid}.`,
+				error: `No live omp instance with pid ${to.pid}${where}.`,
 			});
 		}
-		this.#wakes.sent(to.pid);
+		this.#wakes.sent(meshPeerKey(peer.pid, peer.station?.id));
 		const id = crypto.randomUUID();
 		const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
 		const timer = setTimeout(() => {
@@ -162,11 +258,48 @@ export class AgentMesh {
 		this.#emit({
 			t: "send",
 			id,
-			toPid: to.pid,
+			toPid: peer.pid,
+			...(peer.station ? { toStation: peer.station.id } : {}),
 			to: to.id ?? MAIN_AGENT_ID,
 			from,
 			body,
 			...(progress ? { progress } : {}),
+		});
+		return promise;
+	}
+
+	/**
+	 * Read an agent of an instance on another workstation (its main agent
+	 * without `to.id`), with `segments` as the JSON path into its output. The
+	 * owning instance resolves it as its own `agent://<id>` read.
+	 */
+	read(to: PeerAddress, segments: string[]): Promise<MeshReadResult> {
+		const peer = this.peer(to);
+		if (!this.#tunnel) return Promise.resolve({ ok: false, error: "Not connected to the agent mesh." });
+		if (!peer?.station) {
+			const instance = formatPeerAddress({
+				pid: to.pid,
+				...(to.station === undefined ? {} : { station: to.station }),
+			});
+			return Promise.resolve({
+				ok: false,
+				error: `No live omp instance ${instance} on another workstation. List them with agent://peers?all`,
+			});
+		}
+		const id = crypto.randomUUID();
+		const { promise, resolve } = Promise.withResolvers<MeshReadResult>();
+		const timer = setTimeout(() => {
+			if (this.#reads.delete(id)) resolve({ ok: false, error: "Read timed out." });
+		}, READ_TIMEOUT_MS);
+		timer.unref();
+		this.#reads.set(id, { resolve, timer });
+		this.#emit({
+			t: "read",
+			id,
+			toStation: peer.station.id,
+			toPid: peer.pid,
+			...(to.id ? { agent: to.id } : {}),
+			segments,
 		});
 		return promise;
 	}
@@ -189,6 +322,8 @@ export class AgentMesh {
 	#clearConnection(): void {
 		this.#tunnel = undefined;
 		this.#peers.clear();
+		this.#station = undefined;
+		this.#stations = [];
 		const lease = this.#lease;
 		this.#lease = undefined;
 		if (lease) void this.#client?.release(lease).catch(() => {});
@@ -197,6 +332,11 @@ export class AgentMesh {
 			pending.resolve({ to: "", outcome: "failed", error: "Agent mesh connection closed." });
 		}
 		this.#pending.clear();
+		for (const read of this.#reads.values()) {
+			clearTimeout(read.timer);
+			read.resolve({ ok: false, error: "Agent mesh connection closed." });
+		}
+		this.#reads.clear();
 	}
 
 	#rejoin(): void {
@@ -214,7 +354,9 @@ export class AgentMesh {
 		const signal = this.#lifetime.signal;
 		this.#project ??= await canonicalProjectDir(this.#projectDir);
 		if (signal.aborted) return;
-		const client = await daemonClient();
+		this.#repo ??= projectRepository(this.#projectDir);
+		const [client, repo] = await Promise.all([this.#connectDaemon(), this.#repo]);
+		this.#repoIdentity = repo;
 		if (signal.aborted || client.welcome.caps[AGENT_MESH_KIND] !== AGENT_MESH_VERSION) return;
 		if (!this.#client) {
 			this.#client = client;
@@ -294,6 +436,7 @@ export class AgentMesh {
 			t: "state",
 			state: {
 				project,
+				...(this.#repoIdentity === undefined ? {} : { repo: this.#repoIdentity }),
 				sessionFile,
 				sessionId: sessionManager.getSessionId(),
 				cwd: sessionManager.getCwd(),
@@ -312,10 +455,14 @@ export class AgentMesh {
 	#onMessage(message: MeshDown): void {
 		switch (message.t) {
 			case "roster":
-				this.#peers = new Map(message.peers.map(peer => [peer.pid, peer]));
+				this.#peers = new Map(message.peers.map(peer => [meshPeerKey(peer.pid, peer.station?.id), peer]));
 				return;
 			case "peer":
-				this.#peers.set(message.peer.pid, message.peer);
+				this.#peers.set(meshPeerKey(message.peer.pid, message.peer.station?.id), message.peer);
+				return;
+			case "link":
+				this.#station = message.station;
+				this.#stations = message.stations;
 				return;
 			case "receipt": {
 				const pending = this.#pending.get(message.id);
@@ -325,15 +472,26 @@ export class AgentMesh {
 				pending.resolve(message.receipt);
 				return;
 			}
+			case "read-result": {
+				const read = this.#reads.get(message.id);
+				if (!read) return;
+				this.#reads.delete(message.id);
+				clearTimeout(read.timer);
+				read.resolve(message.result);
+				return;
+			}
 			case "deliver":
 				void this.#deliver(message);
+				return;
+			case "read":
+				void this.#answerRead(message);
 				return;
 		}
 	}
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
 		let receipt: IrcDeliveryReceipt;
-		if (!message.progress && !this.#wakes.spend(message.fromPid)) {
+		if (!message.progress && !this.#wakes.spend(meshPeerKey(message.fromPid, message.fromStation?.id))) {
 			receipt = {
 				to: message.to,
 				outcome: "failed",
@@ -342,6 +500,7 @@ export class AgentMesh {
 		} else {
 			const sender: PeerAddress = {
 				pid: message.fromPid,
+				...(message.fromStation ? { station: message.fromStation.name } : {}),
 				...(message.from === MAIN_AGENT_ID ? {} : { id: message.from }),
 			};
 			const fromLabel = this.label(sender);
@@ -359,5 +518,28 @@ export class AgentMesh {
 			}
 		}
 		this.#emit({ t: "receipt", id: message.id, receipt });
+	}
+
+	/** Another workstation reads one of this instance's agents: resolve it as this instance's own read. */
+	async #answerRead(message: Extract<MeshDown, { t: "read" }>): Promise<void> {
+		let result: MeshReadResult;
+		try {
+			const agent = message.agent ?? MAIN_AGENT_ID;
+			// A roster, a broadcast target or another instance's address is not an agent of this one.
+			if (agent === "peers" || agent === "all" || parsePeerAddress(agent)) {
+				throw new Error(`Not an agent of this instance: ${agent}`);
+			}
+			const sessionFile = this.#session.sessionManager.getSessionFile();
+			const target = [agent, ...message.segments].map(encodeURIComponent).join("/");
+			result = readResult(
+				await InternalUrlRouter.instance().resolve(`agent://${target}`, {
+					settings: this.#session.settings,
+					...(sessionFile ? { sessionFile } : {}),
+				}),
+			);
+		} catch (error) {
+			result = { ok: false, error: toError(error).message };
+		}
+		this.#emit({ t: "read-result", id: message.id, result });
 	}
 }
